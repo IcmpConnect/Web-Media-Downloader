@@ -1321,7 +1321,7 @@ class Crawler: ObservableObject {
             "zdf.de", "servus.com", "kika.de", "rtl.de", "rtl.lu", "n-tv.de", "orf.at", "playsuisse.ch", "srf.ch", 
             "rts.ch", "rsi.ch", "rtve.es", "raiplay.it", "1tv.ru", "bbc.co.uk", "bbc.com", "itv.com", "cbsnews.com",
             "cnn.com", "foxnews.com", "nbcnews.com", "abcnews.go.com", "reuters.com", "bloomberg.com", "sbs.com.au", "abc.net.au",
-            "heavyfetish.com"
+            "heavyfetish.com", "4kporn.xxx"
         ]
         return domains.contains { host == $0 || host.hasSuffix("." + $0) }
     }
@@ -1365,7 +1365,7 @@ class Crawler: ObservableObject {
         if host.contains("bilibili.com") {
             return urlStr.contains("/video/")
         }
-        if host.contains("heavyfetish.com") {
+        if host.contains("heavyfetish.com") || host.contains("4kporn.xxx") {
             return urlStr.contains("/videos/")
         }
         if host.contains("ardmediathek.de") {
@@ -1447,7 +1447,8 @@ class Crawler: ObservableObject {
         
         var args = [
             "--no-playlist",
-            "-P", targetFolder.path
+            "-P", targetFolder.path,
+            "--extractor-args", "generic:impersonate"
         ]
         if isAudioOnly {
             args.append(contentsOf: ["-x", "--audio-format", "mp3"])
@@ -1506,6 +1507,9 @@ class Crawler: ObservableObject {
                                 wasSkippedMinSize = true
                             }
                             if trimmed.contains("ERROR:") {
+                                if trimmed.contains("Cloudflare anti-bot challenge") {
+                                    log("[Cloudflare-Schutz] Website erfordert Anti-Bot-Impersonation (curl_cffi). Bitte unter System-Werkzeuge installieren.", type: .warning)
+                                }
                                 log("[yt-dlp-Fehler] \(trimmed)", type: .error)
                             } else if trimmed.contains("WARNING:") {
                                 log("[yt-dlp-Warnung] \(trimmed)", type: .warning)
@@ -1534,6 +1538,9 @@ class Crawler: ObservableObject {
                             wasSkippedMinSize = true
                         }
                         if trimmed.contains("ERROR:") {
+                            if trimmed.contains("Cloudflare anti-bot challenge") {
+                                log("[Cloudflare-Schutz] Website erfordert Anti-Bot-Impersonation (curl_cffi). Bitte unter System-Werkzeuge installieren.", type: .warning)
+                            }
                             log("[yt-dlp-Fehler] \(trimmed)", type: .error)
                         } else if trimmed.contains("WARNING:") {
                             log("[yt-dlp-Warnung] \(trimmed)", type: .warning)

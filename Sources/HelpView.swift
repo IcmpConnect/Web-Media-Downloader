@@ -161,7 +161,7 @@ struct HelpView: View {
         case .concurrency:
             return "parallelität downloads gleichzeitig geschwindigkeit performance taskgroup rate limit 429 concurrency speed parallel"
         case .videoDownloads:
-            return "yt-dlp videos ffmpeg stream m3u8 manifest cookies chrome watch player streaming hls dash mindestgröße videogröße schieberegler minimum video size slider"
+            return "yt-dlp videos ffmpeg stream m3u8 manifest cookies chrome watch player streaming hls dash mindestgröße videogröße schieberegler minimum video size slider cloudflare anti-bot impersonate impersonation curl_cffi curl-cffi 403 challenge"
         case .documentDownloads:
             return "dokumente pdf word excel powerpoint office docx xlsx pptx odt ods odp rtf txt csv epub berichte documents spreadsheets slides"
         case .audioDownloads:
@@ -434,6 +434,17 @@ struct HelpView: View {
                     Text(isDe ? "• **10 MB bis 1 GB:** Videos, die kleiner als der gewählte Schwellenwert sind, werden automatisch übersprungen." : "• **10 MB to 1 GB:** Videos smaller than the configured threshold are skipped automatically.")
                     Text(isDe ? "• **Plattform-Downloads (yt-dlp):** Es wird der Parameter `--min-filesize` übergeben. Zudem prüft die App das fertige Video nach Abschluss nochmals im Zielordner und entfernt es, falls es unter der Mindestgröße liegt (z. B. bei Live-Streams oder HLS-Streams, bei denen die Dateigröße vorab nicht bekannt ist)." : "• **Platform Downloads (yt-dlp):** The `--min-filesize` parameter is supplied to yt-dlp. In addition, the app inspects the final video file in the target directory upon completion and removes it if it falls below the minimum size (e.g. for streams where size is unknown in advance).")
                     Text(isDe ? "• **Direkte HTTP-Downloads:** Der Crawler prüft vor dem Download die `Content-Length`-Header sowie nach dem Laden die reale Dateigröße." : "• **Direct HTTP Downloads:** The crawler checks the `Content-Length` header beforehand and validates the actual downloaded file size.")
+                }
+            }
+            
+            card(title: isDe ? "Cloudflare-Bot-Schutz & Anti-Bot-Modul (curl_cffi)" : "Cloudflare Anti-Bot & Impersonation (curl_cffi)", icon: "shield.lefthalf.filled") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(isDe ?
+                        "Manche Video-Webseiten schützen sich mit Cloudflare gegen automatische Downloader und antworten mit `HTTP 403 Forbidden` (Anti-Bot Challenge)." :
+                        "Some video portals use Cloudflare to block automated downloaders, replying with `HTTP 403 Forbidden` (Anti-Bot Challenge).")
+                    Text(isDe ? "• **Automatisches Bypassing:** WebMediaDownloader übergibt an `yt-dlp` automatisch `--extractor-args generic:impersonate`." : "• **Automatic Bypassing:** WebMediaDownloader automatically supplies `--extractor-args generic:impersonate` to `yt-dlp`.")
+                    Text(isDe ? "• **Voraussetzung:** Dafür wird das Python-Modul `curl_cffi` benötigt, welches reale TLS- und Browser-Signaturen (Chrome, Safari) imitiert." : "• **Requirement:** This requires the Python module `curl_cffi`, which mimics genuine browser TLS fingerprints (Chrome, Safari).")
+                    Text(isDe ? "• **Einfache Installation:** Unter **System-Werkzeuge** sehen Sie den Status von **Anti-Bot (curl-cffi)**. Falls es fehlt, kann es mit einem Klick auf 'Anti-Bot installieren' direkt nachinstalliert werden." : "• **Easy Setup:** Under **System Tools**, you will see the status badge for **Anti-Bot (curl-cffi)**. If missing, simply click 'Install Anti-Bot' to install it automatically.")
                 }
             }
         }

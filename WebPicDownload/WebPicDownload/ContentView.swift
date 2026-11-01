@@ -135,6 +135,7 @@ struct ContentView: View {
     @State private var brewInstalled = false
     @State private var ytdlpInstalled = false
     @State private var ffmpegInstalled = false
+    @State private var impersonationInstalled = false
     @State private var isInstallingDependencies = false
     
     // Process variables
@@ -210,10 +211,16 @@ struct ContentView: View {
                                     .foregroundColor(ffmpegInstalled ? .green : .red)
                                 Text("ffmpeg")
                             }
+                            HStack(spacing: 4) {
+                                Image(systemName: impersonationInstalled ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                    .foregroundColor(impersonationInstalled ? .green : .orange)
+                                Text(loc("Anti-Bot (curl-cffi)", "Anti-Bot (curl-cffi)"))
+                            }
+                            .help(loc("Ermöglicht das Umgehen von Cloudflare-Bot-Schutz auf Video-Websites.", "Enables bypassing Cloudflare anti-bot challenges on video websites."))
                         }
                         .font(.caption)
                         
-                        if !ytdlpInstalled || !ffmpegInstalled {
+                        if !ytdlpInstalled || !ffmpegInstalled || !impersonationInstalled {
                             Button(action: installDependencies) {
                                 HStack {
                                     if isInstallingDependencies {
@@ -223,7 +230,7 @@ struct ContentView: View {
                                         Text(loc("Installiere...", "Installing..."))
                                     } else {
                                         Image(systemName: "square.and.arrow.down")
-                                        Text(loc("Fehlende Tools installieren", "Install Missing Tools"))
+                                        Text(!ytdlpInstalled || !ffmpegInstalled ? loc("Fehlende Tools installieren", "Install Missing Tools") : loc("Anti-Bot (curl-cffi) installieren", "Install Anti-Bot (curl-cffi)"))
                                     }
                                 }
                             }
@@ -1064,6 +1071,54 @@ struct ContentView: View {
         self.brewInstalled = paths.contains { fileManager.fileExists(atPath: "\($0)/brew") }
         self.ytdlpInstalled = paths.contains { fileManager.fileExists(atPath: "\($0)/yt-dlp") }
         self.ffmpegInstalled = paths.contains { fileManager.fileExists(atPath: "\($0)/ffmpeg") }
+        
+        if self.ytdlpInstalled {
+            checkImpersonation()
+        } else {
+            self.impersonationInstalled = false
+        }
+    }
+    
+    private func findYtdlpExecutable() -> String? {
+        let standardPaths = ["/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp", "/usr/bin/yt-dlp", "/bin/yt-dlp"]
+        return standardPaths.first { FileManager.default.fileExists(atPath: $0) }
+    }
+    
+    private func findYtdlpPython() -> String? {
+        guard let ytdlpPath = findYtdlpExecutable() else { return nil }
+        let realUrl = URL(fileURLWithPath: ytdlpPath).resolvingSymlinksInPath()
+        guard let content = try? String(contentsOf: realUrl, encoding: .utf8) else { return nil }
+        guard let firstLine = content.components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespacesAndNewlines),
+              firstLine.hasPrefix("#!") else { return nil }
+        let pyPath = String(firstLine.dropFirst(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+        if FileManager.default.fileExists(atPath: pyPath) {
+            return pyPath
+        }
+        return nil
+    }
+    
+    private func checkImpersonation() {
+        guard let ytdlpPath = findYtdlpExecutable() else { return }
+        Task.detached {
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: ytdlpPath)
+            task.arguments = ["--list-impersonate-targets"]
+            var env = ProcessInfo.processInfo.environment
+            let currentPath = env["PATH"] ?? ""
+            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + currentPath
+            task.environment = env
+            let pipe = Pipe()
+            task.standardOutput = pipe
+            try? task.run()
+            task.waitUntilExit()
+            if let data = try? pipe.fileHandleForReading.readToEnd(),
+               let output = String(data: data, encoding: .utf8) {
+                let available = output.contains("curl_cffi") && !output.contains("(unavailable)")
+                DispatchQueue.main.async {
+                    self.impersonationInstalled = available
+                }
+            }
+        }
     }
     
     private func getBrewPath() -> String? {
@@ -1079,67 +1134,97 @@ struct ContentView: View {
         }
         
         isInstallingDependencies = true
-        addLog("Starte automatische Installation von yt-dlp und ffmpeg über Homebrew...", type: .info)
-        
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: brewPath)
-        task.arguments = ["install", "yt-dlp", "ffmpeg"]
-        
-        var env = ProcessInfo.processInfo.environment
-        let currentPath = env["PATH"] ?? ""
-        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + currentPath
-        task.environment = env
-        
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = pipe
-        
-        let fileHandle = pipe.fileHandleForReading
         
         Task {
-            do {
-                try task.run()
+            // 1. Install missing brew packages if needed
+            if !ytdlpInstalled || !ffmpegInstalled {
+                addLog("Starte automatische Installation von yt-dlp und ffmpeg über Homebrew...", type: .info)
                 
-                while task.isRunning {
-                    if let data = try? fileHandle.read(upToCount: 512), !data.isEmpty,
-                       let output = String(data: data, encoding: .utf8) {
-                        let lines = output.components(separatedBy: .newlines)
-                        for line in lines {
-                            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !trimmed.isEmpty {
-                                addLog("[Homebrew] \(trimmed)", type: .info)
+                let task = Process()
+                task.executableURL = URL(fileURLWithPath: brewPath)
+                task.arguments = ["install", "yt-dlp", "ffmpeg"]
+                
+                var env = ProcessInfo.processInfo.environment
+                let currentPath = env["PATH"] ?? ""
+                env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + currentPath
+                task.environment = env
+                
+                let pipe = Pipe()
+                task.standardOutput = pipe
+                task.standardError = pipe
+                let fileHandle = pipe.fileHandleForReading
+                
+                do {
+                    try task.run()
+                    while task.isRunning {
+                        if let data = try? fileHandle.read(upToCount: 512), !data.isEmpty,
+                           let output = String(data: data, encoding: .utf8) {
+                            let lines = output.components(separatedBy: .newlines)
+                            for line in lines {
+                                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !trimmed.isEmpty {
+                                    addLog("[Homebrew] \(trimmed)", type: .info)
+                                }
                             }
                         }
+                        try? await Task.sleep(nanoseconds: 100_000_000)
                     }
-                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    task.waitUntilExit()
+                } catch {
+                    addLog("Fehler beim Ausführen von brew: \(error.localizedDescription)", type: .error)
                 }
+            }
+            
+            // 2. Install curl_cffi into yt-dlp Python environment for Cloudflare Anti-Bot bypass
+            if let pyPath = findYtdlpPython() {
+                addLog("Installiere Cloudflare Anti-Bot-Modul (curl_cffi) für yt-dlp...", type: .info)
+                let pipTask = Process()
+                pipTask.executableURL = URL(fileURLWithPath: pyPath)
+                pipTask.arguments = ["-m", "pip", "install", "curl_cffi>=0.10.0,<=0.16.9"]
                 
-                if let remainingData = try? fileHandle.readToEnd(), !remainingData.isEmpty,
-                   let output = String(data: remainingData, encoding: .utf8) {
-                    let lines = output.components(separatedBy: .newlines)
-                    for line in lines {
-                        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !trimmed.isEmpty {
-                            addLog("[Homebrew] \(trimmed)", type: .info)
+                var env = ProcessInfo.processInfo.environment
+                let currentPath = env["PATH"] ?? ""
+                env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + currentPath
+                pipTask.environment = env
+                
+                let pipPipe = Pipe()
+                pipTask.standardOutput = pipPipe
+                pipTask.standardError = pipPipe
+                let pipHandle = pipPipe.fileHandleForReading
+                
+                do {
+                    try pipTask.run()
+                    while pipTask.isRunning {
+                        if let data = try? pipHandle.read(upToCount: 512), !data.isEmpty,
+                           let output = String(data: data, encoding: .utf8) {
+                            let lines = output.components(separatedBy: .newlines)
+                            for line in lines {
+                                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !trimmed.isEmpty && (trimmed.contains("Successfully") || trimmed.contains("Requirement") || trimmed.contains("Installing")) {
+                                    addLog("[Anti-Bot] \(trimmed)", type: .info)
+                                }
+                            }
                         }
+                        try? await Task.sleep(nanoseconds: 100_000_000)
                     }
-                }
-                
-                task.waitUntilExit()
-                
-                DispatchQueue.main.async {
-                    self.isInstallingDependencies = false
-                    self.checkDependencies()
-                    if self.ytdlpInstalled && self.ffmpegInstalled {
-                        self.addLog("Installation erfolgreich abgeschlossen!", type: .success)
+                    pipTask.waitUntilExit()
+                    if pipTask.terminationStatus == 0 {
+                        addLog("Anti-Bot-Modul (curl_cffi) erfolgreich installiert!", type: .success)
                     } else {
-                        self.addLog("Installation abgeschlossen. Bitte überprüfen Sie, ob Fehler aufgetreten sind.", type: .warning)
+                        addLog("Anti-Bot-Modul konnte nicht vollständig installiert werden (Exit-Code \(pipTask.terminationStatus)).", type: .warning)
                     }
+                } catch {
+                    addLog("Fehler bei pip install curl_cffi: \(error.localizedDescription)", type: .warning)
                 }
-            } catch {
-                DispatchQueue.main.async {
-                    self.isInstallingDependencies = false
-                    self.addLog("Fehler beim Ausführen von brew: \(error.localizedDescription)", type: .error)
+            }
+            
+            DispatchQueue.main.async {
+                self.isInstallingDependencies = false
+                self.checkDependencies()
+                if self.ytdlpInstalled && self.ffmpegInstalled {
+                    self.addLog("Installation erfolgreich abgeschlossen!", type: .success)
+                } else {
+                    self.addLog("Installation abgeschlossen. Bitte überprüfen Sie, ob Fehler aufgetreten sind.", type: .warning)
                 }
             }
         }
