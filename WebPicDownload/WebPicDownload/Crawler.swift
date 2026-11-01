@@ -1321,7 +1321,7 @@ class Crawler: ObservableObject {
             "zdf.de", "servus.com", "kika.de", "rtl.de", "rtl.lu", "n-tv.de", "orf.at", "playsuisse.ch", "srf.ch", 
             "rts.ch", "rsi.ch", "rtve.es", "raiplay.it", "1tv.ru", "bbc.co.uk", "bbc.com", "itv.com", "cbsnews.com",
             "cnn.com", "foxnews.com", "nbcnews.com", "abcnews.go.com", "reuters.com", "bloomberg.com", "sbs.com.au", "abc.net.au",
-            "heavyfetish.com", "4kporn.xxx"
+            "heavyfetish.com", "4kporn.xxx", "eporner.com"
         ]
         return domains.contains { host == $0 || host.hasSuffix("." + $0) }
     }
@@ -1333,6 +1333,10 @@ class Crawler: ObservableObject {
         let urlStr = url.absoluteString.lowercased()
         let cleanPath = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         if cleanPath.isEmpty { return false }
+        
+        if host.contains("eporner.com") {
+            return urlStr.contains("/video-") || urlStr.contains("/hd-porn/") || urlStr.contains("/embed/")
+        }
         
         if host.contains("youtube.com") || host.contains("youtu.be") {
             return urlStr.contains("/watch") || urlStr.contains("youtu.be/") || urlStr.contains("/embed/") || urlStr.contains("/v/") || urlStr.contains("/shorts/")
@@ -1378,7 +1382,7 @@ class Crawler: ObservableObject {
             return urlStr.contains("/videos/") || urlStr.contains("/player/")
         }
         
-        let videoKeywords = ["/video/", "/videos/", "/player/", "/play/", "/watch/", "/clip/", "/beitrag/"]
+        let videoKeywords = ["/video/", "/videos/", "/video-", "/player/", "/play/", "/watch/", "/clip/", "/beitrag/"]
         return videoKeywords.contains { urlStr.contains($0) }
     }
     
@@ -1510,6 +1514,9 @@ class Crawler: ObservableObject {
                                 if trimmed.contains("Cloudflare anti-bot challenge") {
                                     log("[Cloudflare-Schutz] Website erfordert Anti-Bot-Impersonation (curl_cffi). Bitte unter System-Werkzeuge installieren.", type: .warning)
                                 }
+                                if trimmed.contains("Video has been deleted") || trimmed.contains("Unable to extract hash") || trimmed.contains("This video has been removed") || trimmed.contains("Video has been removed") {
+                                    log("[Video-Status] Das Video wurde vom Anbieter gelöscht oder ist nicht mehr verfügbar.", type: .warning)
+                                }
                                 log("[yt-dlp-Fehler] \(trimmed)", type: .error)
                             } else if trimmed.contains("WARNING:") {
                                 log("[yt-dlp-Warnung] \(trimmed)", type: .warning)
@@ -1540,6 +1547,9 @@ class Crawler: ObservableObject {
                         if trimmed.contains("ERROR:") {
                             if trimmed.contains("Cloudflare anti-bot challenge") {
                                 log("[Cloudflare-Schutz] Website erfordert Anti-Bot-Impersonation (curl_cffi). Bitte unter System-Werkzeuge installieren.", type: .warning)
+                            }
+                            if trimmed.contains("Video has been deleted") || trimmed.contains("Unable to extract hash") || trimmed.contains("This video has been removed") || trimmed.contains("Video has been removed") {
+                                log("[Video-Status] Das Video wurde vom Anbieter gelöscht oder ist nicht mehr verfügbar.", type: .warning)
                             }
                             log("[yt-dlp-Fehler] \(trimmed)", type: .error)
                         } else if trimmed.contains("WARNING:") {
