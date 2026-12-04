@@ -462,7 +462,16 @@ class Crawler: ObservableObject {
             do {
                 let html = try await fetchHTML(from: url)
                 
-                let mediaUrls = parseMediaUrls(from: html, baseUrl: url)
+                var mediaUrls = parseMediaUrls(from: html, baseUrl: url)
+                if downloadAudios || downloadVideos {
+                    let wixMediaUrls = await fetchWixFeaturesMediaUrls(from: html, baseUrl: url)
+                    if !wixMediaUrls.isEmpty {
+                        let existing = Set(mediaUrls)
+                        for wixUrl in wixMediaUrls where !existing.contains(wixUrl) {
+                            mediaUrls.append(wixUrl)
+                        }
+                    }
+                }
                 let fileConcurrency = max(1, max(
                     downloadImages ? maxConcurrentImageDownloads : 0,
                     downloadAudios ? maxConcurrentAudioDownloads : 0,
@@ -585,6 +594,51 @@ class Crawler: ObservableObject {
         }
     }
     
+    private func fetchWixFeaturesMediaUrls(from html: String, baseUrl: URL) async -> [URL] {
+        guard html.contains("siteassets.parastorage.com/pages/pages/thunderbolt"),
+              html.contains("thunderbolt-features") else {
+            return []
+        }
+        
+        guard let linkRegex = try? NSRegularExpression(pattern: "<link\\b[^>]+>", options: [.caseInsensitive]) else {
+            return []
+        }
+        let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
+        let linkTags = linkRegex.matches(in: html, options: [], range: nsRange).compactMap { match -> String? in
+            guard let range = Range(match.range, in: html) else { return nil }
+            return String(html[range])
+        }
+        
+        var featureUrls: [URL] = []
+        for tag in linkTags {
+            guard tag.contains("thunderbolt-features"),
+                  tag.contains("id=\"features_") || tag.contains("id='features_"),
+                  !tag.contains("features_masterPage") else {
+                continue
+            }
+            if let href = extractMatches(in: tag, regex: "href=[\"']([^\"']+)[\"']").first {
+                let unescaped = href.replacingOccurrences(of: "&amp;", with: "&")
+                if let url = URL(string: unescaped, relativeTo: baseUrl)?.absoluteURL {
+                    featureUrls.append(url)
+                }
+            }
+        }
+        
+        var extracted: [URL] = []
+        for featureUrl in featureUrls {
+            if isCancelled { break }
+            do {
+                let jsonText = try await fetchHTML(from: featureUrl)
+                let normalizedJson = jsonText.replacingOccurrences(of: "\\/", with: "/")
+                let found = parseMediaUrls(from: normalizedJson, baseUrl: baseUrl)
+                extracted.append(contentsOf: found)
+            } catch {
+                // Ignore individual feature JSON fetch errors
+            }
+        }
+        return extracted
+    }
+    
     private func extractMatches(in html: String, regex: String) -> [String] {
         guard let r = try? NSRegularExpression(pattern: regex, options: [.caseInsensitive]) else { return [] }
         let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
@@ -639,13 +693,14 @@ class Crawler: ObservableObject {
             }
             
             // 3c. Extract hidden streaming manifests (.m3u8, .mpd) or direct video files from JS/raw text
+            let normalizedText = html.replacingOccurrences(of: "\\/", with: "/")
             let manifestRegex = "(https?://[^\"'\\s<>]+?\\.(?:m3u8|mpd|mp4|webm|mov|avi|mkv|flv|wmv|m4v|3gp)(?:/[^\"'\\s<>]*)?(?:\\?[^\"'\\s<>]*)?)"
             if let r = try? NSRegularExpression(pattern: manifestRegex, options: [.caseInsensitive]) {
-                let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
-                let matches = r.matches(in: html, options: [], range: nsRange)
+                let nsRange = NSRange(normalizedText.startIndex..<normalizedText.endIndex, in: normalizedText)
+                let matches = r.matches(in: normalizedText, options: [], range: nsRange)
                 for match in matches {
-                    if let range = Range(match.range, in: html) {
-                        let matchedStr = String(html[range])
+                    if let range = Range(match.range, in: normalizedText) {
+                        let matchedStr = String(normalizedText[range])
                         urls.insert(matchedStr)
                     }
                 }
@@ -662,13 +717,14 @@ class Crawler: ObservableObject {
             urls.formUnion(enclosureSrc)
             
             // Direct audio regex scanning (.mp3, .m4a, .aac, .flac, .wav, .ogg, .opus, etc.)
+            let normalizedText = html.replacingOccurrences(of: "\\/", with: "/")
             let audioFileRegex = "(https?://[^\"'\\s<>]+?\\.(?:mp3|m4a|aac|wav|flac|ogg|oga|opus|wma|aiff|alac)(?:/[^\"'\\s<>]*)?(?:\\?[^\"'\\s<>]*)?)"
             if let r = try? NSRegularExpression(pattern: audioFileRegex, options: [.caseInsensitive]) {
-                let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
-                let matches = r.matches(in: html, options: [], range: nsRange)
+                let nsRange = NSRange(normalizedText.startIndex..<normalizedText.endIndex, in: normalizedText)
+                let matches = r.matches(in: normalizedText, options: [], range: nsRange)
                 for match in matches {
-                    if let range = Range(match.range, in: html) {
-                        let matchedStr = String(html[range])
+                    if let range = Range(match.range, in: normalizedText) {
+                        let matchedStr = String(normalizedText[range])
                         urls.insert(matchedStr)
                     }
                 }
