@@ -110,7 +110,7 @@ struct ContentView: View {
     @State private var startUrl = ""
     @State private var targetFolder = ""
     @State private var minSizeKB: Double = 50
-    @State private var maxDepth = 0
+    @State private var maxDepth = 1
     @State private var followExternal = false
     @State private var preventDuplicates = true
     @State private var structureByPage = true
