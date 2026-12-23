@@ -651,84 +651,243 @@ class Crawler: ObservableObject {
         }
     }
     
-    private func parseMediaUrls(from html: String, baseUrl: URL) -> [URL] {
-        var urls = Set<String>()
+    private func extractSrcsetUrls(from html: String, attribute: String) -> [String] {
+        var results: [String] = []
+        let matches = extractMatches(in: html, regex: "\\b\(attribute)=[\"']([^\"']+)[\"']")
+        for srcset in matches {
+            let parts = srcset.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            for part in parts {
+                if let first = part.components(separatedBy: " ").first, !first.isEmpty {
+                    results.append(first)
+                }
+            }
+        }
+        return results
+    }
+    
+    private func extractMetaContent(in html: String, properties: [String]) -> [String] {
+        let lowerProps = Set(properties.map { $0.lowercased() })
+        guard let metaRegex = try? NSRegularExpression(pattern: "<meta\\b[^>]+>", options: [.caseInsensitive]) else { return [] }
+        let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
+        var results: [String] = []
+        for match in metaRegex.matches(in: html, options: [], range: nsRange) {
+            guard let range = Range(match.range, in: html) else { continue }
+            let tag = String(html[range])
+            let key = extractMatches(in: tag, regex: "\\b(?:property|name)=[\"']([^\"']+)[\"']").first?.lowercased()
+            if let key, lowerProps.contains(key),
+               let content = extractMatches(in: tag, regex: "\\bcontent=[\"']([^\"']+)[\"']").first,
+               !content.isEmpty {
+                results.append(content)
+            }
+        }
+        return results
+    }
+    
+    private func extractJsonLdMediaUrls(in html: String) -> [String] {
+        let blocks = extractMatches(in: html, regex: "<script[^>]+type=[\"']application/ld\\+json[\"'][^>]*>([\\s\\S]*?)</script>")
+        var results: [String] = []
         
-        // 1. <img> tags
-        if downloadImages {
-            let imgMatches = extractMatches(in: html, regex: "<img[^>]+src=[\"']([^\"']+)[\"']")
-            urls.formUnion(imgMatches)
-            
-            // 2. srcset inside <img> or <source>
-            let srcsetMatches = extractMatches(in: html, regex: "srcset=[\"']([^\"']+)[\"']")
-            for srcset in srcsetMatches {
-                let parts = srcset.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                for part in parts {
-                    if let first = part.components(separatedBy: " ").first, !first.isEmpty {
-                        urls.insert(first)
+        func collect(from value: Any) {
+            if let dict = value as? [String: Any] {
+                let rawTypes: [String]
+                if let t = dict["@type"] as? String {
+                    rawTypes = [t.lowercased()]
+                } else if let ts = dict["@type"] as? [String] {
+                    rawTypes = ts.map { $0.lowercased() }
+                } else {
+                    rawTypes = []
+                }
+                
+                let isAudioObj = rawTypes.contains { ["audioobject", "musicrecording", "podcastepisode", "radioepisode"].contains($0) }
+                let isVideoObj = rawTypes.contains { ["videoobject", "movie", "tvepisode", "clip"].contains($0) }
+                let isImageObj = rawTypes.contains { ["imageobject", "photograph"].contains($0) }
+                
+                let includeAudio = downloadAudios && (isAudioObj || rawTypes.isEmpty)
+                let includeVideo = downloadVideos && (isVideoObj || rawTypes.isEmpty)
+                let includeImage = downloadImages && isImageObj
+                
+                if includeAudio || includeVideo || includeImage {
+                    for key in ["contentUrl", "embedUrl"] {
+                        if let s = dict[key] as? String, !s.isEmpty {
+                            results.append(s)
+                        }
+                    }
+                    if isImageObj && downloadImages, let u = dict["url"] as? String, !u.isEmpty {
+                        results.append(u)
+                    }
+                    if isAudioObj && downloadAudios, let u = dict["url"] as? String, !u.isEmpty {
+                        results.append(u)
+                    }
+                }
+                
+                // Thumbnail / image fields on any object when downloading images
+                if downloadImages, let img = dict["image"] {
+                    if let s = img as? String, !s.isEmpty {
+                        results.append(s)
+                    } else if let arr = img as? [String] {
+                        results.append(contentsOf: arr.filter { !$0.isEmpty })
+                    } else if let imgDict = img as? [String: Any], let u = imgDict["url"] as? String, !u.isEmpty {
+                        results.append(u)
+                    }
+                }
+                
+                for (_, nested) in dict {
+                    collect(from: nested)
+                }
+            } else if let array = value as? [Any] {
+                for item in array {
+                    collect(from: item)
+                }
+            }
+        }
+        
+        for rawBlock in blocks {
+            let trimmed = rawBlock.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let data = trimmed.data(using: .utf8),
+                  let json = try? JSONSerialization.jsonObject(with: data) else { continue }
+            collect(from: json)
+        }
+        return results
+    }
+    
+    private func extractAbsoluteAndRelativeMediaUrls(in text: String, extensionsPattern: String) -> [String] {
+        var results: [String] = []
+        let absPattern = "(https?://[^\"'\\s<>{}$]+?\\.(?:\(extensionsPattern))(?:/[^\"'\\s<>{}$]*)?(?:\\?[^\"'\\s<>{}$]*)?)"
+        if let r = try? NSRegularExpression(pattern: absPattern, options: [.caseInsensitive]) {
+            let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+            for match in r.matches(in: text, options: [], range: nsRange) {
+                if let range = Range(match.range(at: 1), in: text) {
+                    results.append(String(text[range]))
+                }
+            }
+        }
+        
+        // Quoted relative paths like "/media/folge1.mp3" or "audio/track.mp3?v=2"
+        let relPattern = "[\"']((?:/|\\.\\./|\\./)?[a-zA-Z0-9_\\-./%]+\\.(?:\(extensionsPattern))(?:\\?[^\"'\\s<>{}$]*)?)[\"']"
+        if let r = try? NSRegularExpression(pattern: relPattern, options: [.caseInsensitive]) {
+            let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+            for match in r.matches(in: text, options: [], range: nsRange) {
+                if let range = Range(match.range(at: 1), in: text) {
+                    let candidate = String(text[range])
+                    if !candidate.lowercased().hasPrefix("http") && !candidate.hasPrefix("//") {
+                        results.append(candidate)
                     }
                 }
             }
+        }
+        return results
+    }
+    
+    private func parseMediaUrls(from html: String, baseUrl: URL) -> [URL] {
+        var urls = Set<String>()
+        let normalizedText = html.replacingOccurrences(of: "\\/", with: "/")
+        
+        // 1. Images: <img>, lazy-loading attributes, srcset/data-srcset, <video poster>, CSS url(...)
+        if downloadImages {
+            urls.formUnion(extractMatches(in: html, regex: "<img[^>]+\\bsrc=[\"']([^\"']+)[\"']"))
+            urls.formUnion(extractMatches(in: html, regex: "<img[^>]+\\b(?:data-src|data-lazy-src|data-original|data-hi-res-src)=[\"']([^\"']+)[\"']"))
+            urls.formUnion(extractMatches(in: html, regex: "<video[^>]+\\bposter=[\"']([^\"']+)[\"']"))
+            urls.formUnion(extractMatches(in: html, regex: "\\b(?:data-bg|data-background|data-background-image)=[\"']([^\"']+)[\"']"))
             
-            // 4. CSS inline style background-image
+            // srcset and data-srcset inside <img> or <source>
+            urls.formUnion(extractSrcsetUrls(from: html, attribute: "srcset"))
+            urls.formUnion(extractSrcsetUrls(from: html, attribute: "data-srcset"))
+            
+            // CSS inline style background-image
             let bgMatches = extractMatches(in: html, regex: "url\\(['\"]?([^'\")\\s]+)['\"]?\\)")
             urls.formUnion(bgMatches)
+            
+            // Open Graph / Twitter image meta tags
+            urls.formUnion(extractMetaContent(in: html, properties: ["og:image", "og:image:url", "og:image:secure_url", "twitter:image"]))
         }
         
-        // 3. <source src="..."> for videos
+        // 2. <source> tags (used by <video>, <audio>, and <picture>)
+        if downloadVideos || downloadAudios || downloadImages {
+            let sourceTags = (try? NSRegularExpression(pattern: "<source\\b[^>]+>", options: [.caseInsensitive]))?
+                .matches(in: html, options: [], range: NSRange(html.startIndex..<html.endIndex, in: html))
+                .compactMap { Range($0.range, in: html).map { String(html[$0]) } } ?? []
+            
+            for tag in sourceTags {
+                let typeAttr = extractMatches(in: tag, regex: "\\btype=[\"']([^\"']+)[\"']").first?.lowercased() ?? ""
+                let candidates = extractMatches(in: tag, regex: "\\b(?:src|data-src)=[\"']([^\"']+)[\"']")
+                for candidate in candidates {
+                    let isAudExt = candidate.range(of: "\\.(mp3|m4a|aac|wav|flac|ogg|oga|opus|wma|aiff|alac|weba)(\\?|$)", options: [.regularExpression, .caseInsensitive]) != nil
+                    let isVidExt = candidate.range(of: "\\.(mp4|webm|ogg|ogv|mov|avi|mkv|flv|wmv|m4v|3gp|m3u8|mpd)(\\?|$)", options: [.regularExpression, .caseInsensitive]) != nil
+                    let isImgExt = candidate.range(of: "\\.(jpg|jpeg|png|gif|webp|avif|svg)(\\?|$)", options: [.regularExpression, .caseInsensitive]) != nil
+                    
+                    if downloadAudios && (typeAttr.hasPrefix("audio/") || isAudExt) {
+                        urls.insert(candidate)
+                    } else if downloadVideos && (typeAttr.hasPrefix("video/") || typeAttr.contains("mpegurl") || typeAttr.contains("dash+xml") || isVidExt) {
+                        urls.insert(candidate)
+                    } else if downloadImages && (typeAttr.hasPrefix("image/") || isImgExt) {
+                        urls.insert(candidate)
+                    } else if (downloadVideos && !typeAttr.hasPrefix("audio/") && !typeAttr.hasPrefix("image/")) {
+                        urls.insert(candidate)
+                    }
+                }
+            }
+        }
+        
+        // 3. Videos: <video>, lazy data-attributes, <iframe> embeds, meta tags, absolute & relative script/JSON URLs
         if downloadVideos {
-            let sourceSrc = extractMatches(in: html, regex: "<source[^>]+src=[\"']([^\"']+)[\"']")
-            urls.formUnion(sourceSrc)
+            urls.formUnion(extractMatches(in: html, regex: "<video[^>]+\\b(?:src|data-src)=[\"']([^\"']+)[\"']"))
+            urls.formUnion(extractMatches(in: html, regex: "\\b(?:data-video|data-video-url)=[\"']([^\"']+)[\"']"))
             
-            let videoSrc = extractMatches(in: html, regex: "<video[^>]+src=[\"']([^\"']+)[\"']")
-            urls.formUnion(videoSrc)
-            
-            // 3b. <iframe> tags for embedded video platforms
-            let iframeSrc = extractMatches(in: html, regex: "<iframe[^>]+src=[\"']([^\"']+)[\"']")
+            // <iframe> tags for embedded video platforms
+            let videoIframeHosts = [
+                "youtube.com", "youtu.be", "youtube-nocookie.com", "vimeo.com", "dailymotion.com",
+                "twitch.tv", "rumble.com", "odysee.com", "bitchute.com", "streamable.com",
+                "wistia.com", "arte.tv", "ardmediathek.de", "zdf.de", "eporner.com"
+            ]
+            let iframeSrc = extractMatches(in: html, regex: "<iframe[^>]+\\b(?:src|data-src)=[\"']([^\"']+)[\"']")
             for src in iframeSrc {
                 let lower = src.lowercased()
-                if lower.contains("youtube.com") || lower.contains("youtu.be") || lower.contains("vimeo.com") || lower.contains("dailymotion.com") {
+                if videoIframeHosts.contains(where: { lower.contains($0) }) {
                     urls.insert(src)
                 }
             }
             
-            // 3c. Extract hidden streaming manifests (.m3u8, .mpd) or direct video files from JS/raw text
-            let normalizedText = html.replacingOccurrences(of: "\\/", with: "/")
-            let manifestRegex = "(https?://[^\"'\\s<>]+?\\.(?:m3u8|mpd|mp4|webm|mov|avi|mkv|flv|wmv|m4v|3gp)(?:/[^\"'\\s<>]*)?(?:\\?[^\"'\\s<>]*)?)"
-            if let r = try? NSRegularExpression(pattern: manifestRegex, options: [.caseInsensitive]) {
-                let nsRange = NSRange(normalizedText.startIndex..<normalizedText.endIndex, in: normalizedText)
-                let matches = r.matches(in: normalizedText, options: [], range: nsRange)
-                for match in matches {
-                    if let range = Range(match.range, in: normalizedText) {
-                        let matchedStr = String(normalizedText[range])
-                        urls.insert(matchedStr)
-                    }
-                }
-            }
+            // Open Graph video meta tags
+            urls.formUnion(extractMetaContent(in: html, properties: ["og:video", "og:video:url", "og:video:secure_url"]))
+            
+            // Extract hidden streaming manifests (.m3u8, .mpd) or direct video files from JS/raw text (absolute & relative)
+            urls.formUnion(extractAbsoluteAndRelativeMediaUrls(in: normalizedText, extensionsPattern: "m3u8|mpd|mp4|webm|mov|avi|mkv|flv|wmv|m4v|3gp"))
         }
         
-        // 3d. <audio> tags and <source> inside <audio>
+        // 4. Audios: <audio>, lazy data-attributes, <enclosure>, <iframe> embeds, meta tags, absolute & relative script/JSON URLs
         if downloadAudios {
-            let audioSrc = extractMatches(in: html, regex: "<audio[^>]+src=[\"']([^\"']+)[\"']")
-            urls.formUnion(audioSrc)
+            urls.formUnion(extractMatches(in: html, regex: "<audio[^>]+\\b(?:src|data-src)=[\"']([^\"']+)[\"']"))
+            urls.formUnion(extractMatches(in: html, regex: "\\b(?:data-audio|data-audio-url|data-mp3)=[\"']([^\"']+)[\"']"))
             
             // Podcast and RSS enclosures: <enclosure url="..." type="audio/..." />
-            let enclosureSrc = extractMatches(in: html, regex: "<enclosure[^>]+url=[\"']([^\"']+)[\"']")
+            let enclosureSrc = extractMatches(in: html, regex: "<enclosure[^>]+\\burl=[\"']([^\"']+)[\"']")
             urls.formUnion(enclosureSrc)
             
-            // Direct audio regex scanning (.mp3, .m4a, .aac, .flac, .wav, .ogg, .opus, etc.)
-            let normalizedText = html.replacingOccurrences(of: "\\/", with: "/")
-            let audioFileRegex = "(https?://[^\"'\\s<>]+?\\.(?:mp3|m4a|aac|wav|flac|ogg|oga|opus|wma|aiff|alac)(?:/[^\"'\\s<>]*)?(?:\\?[^\"'\\s<>]*)?)"
-            if let r = try? NSRegularExpression(pattern: audioFileRegex, options: [.caseInsensitive]) {
-                let nsRange = NSRange(normalizedText.startIndex..<normalizedText.endIndex, in: normalizedText)
-                let matches = r.matches(in: normalizedText, options: [], range: nsRange)
-                for match in matches {
-                    if let range = Range(match.range, in: normalizedText) {
-                        let matchedStr = String(normalizedText[range])
-                        urls.insert(matchedStr)
-                    }
+            // <iframe> tags for embedded audio/podcast players
+            let audioIframeHosts = [
+                "soundcloud.com", "bandcamp.com", "podigee.io", "buzzsprout.com",
+                "anchor.fm", "podbean.com", "spreaker.com", "mixcloud.com",
+                "audiomack.com", "transistor.fm", "captivate.fm", "libsyn.com",
+                "simplecast.com", "megaphone.fm", "ardaudiothek.de", "ardsounds.de"
+            ]
+            let iframeSrc = extractMatches(in: html, regex: "<iframe[^>]+\\b(?:src|data-src)=[\"']([^\"']+)[\"']")
+            for src in iframeSrc {
+                let lower = src.lowercased()
+                if audioIframeHosts.contains(where: { lower.contains($0) }) {
+                    urls.insert(src)
                 }
             }
+            
+            // Open Graph audio meta tags
+            urls.formUnion(extractMetaContent(in: html, properties: ["og:audio", "og:audio:url", "og:audio:secure_url"]))
+            
+            // Direct audio regex scanning (absolute & relative, incl. .weba)
+            urls.formUnion(extractAbsoluteAndRelativeMediaUrls(in: normalizedText, extensionsPattern: "mp3|m4a|aac|wav|flac|ogg|oga|opus|wma|aiff|alac|weba"))
+        }
+        
+        // 4a. Structured data (JSON-LD) for AudioObject / VideoObject / ImageObject
+        if downloadAudios || downloadVideos || downloadImages {
+            urls.formUnion(extractJsonLdMediaUrls(in: html))
         }
         
         // 4b. <embed> and <object> tags for documents (e.g. PDFs)
@@ -763,7 +922,8 @@ class Crawler: ObservableObject {
         var resolvedUrls = [URL]()
         for rawUrlStr in urls {
             let urlStr = rawUrlStr.replacingOccurrences(of: "&amp;", with: "&")
-            if urlStr.hasPrefix("data:") { continue }
+            let lower = urlStr.lowercased()
+            if urlStr.isEmpty || lower.hasPrefix("data:") || lower.hasPrefix("blob:") || lower.hasPrefix("javascript:") { continue }
             if let resolved = URL(string: urlStr, relativeTo: baseUrl) {
                 resolvedUrls.append(resolved.absoluteURL)
             }
@@ -1325,7 +1485,9 @@ class Crawler: ObservableObject {
         let host = url.host?.lowercased() ?? ""
         let domains = [
             "ardsounds.de", "ardaudiothek.de", "soundcloud.com", "audiomack.com",
-            "bandcamp.com", "mixcloud.com", "podcasts.apple.com", "podcast.de", "deezer.com"
+            "bandcamp.com", "mixcloud.com", "podcasts.apple.com", "podcast.de", "deezer.com",
+            "podigee.io", "buzzsprout.com", "anchor.fm", "podbean.com", "spreaker.com",
+            "transistor.fm", "captivate.fm", "libsyn.com", "simplecast.com", "megaphone.fm"
         ]
         return domains.contains { host == $0 || host.hasSuffix("." + $0) }
     }
