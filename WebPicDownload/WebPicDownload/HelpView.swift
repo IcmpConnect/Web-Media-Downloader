@@ -66,7 +66,7 @@ struct HelpView: View {
                 Image(systemName: "book.pages.fill")
                     .font(.title2)
                     .foregroundColor(.accentColor)
-                let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0"
+                let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0"
                 Text(loc("WebMediaDownloader v\(appVersion) – Anleitung & Hilfesystem", "WebMediaDownloader v\(appVersion) – Help & User Guide"))
                     .font(.headline)
                 Spacer()

@@ -14,7 +14,7 @@ final class AppUpdateChecker: ObservableObject {
     
     private init() {
         self.currentVersion = Self.normalizeTag(
-            Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0"
+            Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0"
         )
     }
     
