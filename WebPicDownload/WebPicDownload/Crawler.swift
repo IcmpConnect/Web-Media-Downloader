@@ -1447,16 +1447,9 @@ class Crawler: ObservableObject {
     }
     
     private func findYtdlpPath() -> String? {
-        let commonPaths = [
-            "/opt/homebrew/bin/yt-dlp",
-            "/usr/local/bin/yt-dlp",
-            "/usr/bin/yt-dlp",
-            "/bin/yt-dlp"
-        ]
-        for path in commonPaths {
-            if FileManager.default.fileExists(atPath: path) {
-                return path
-            }
+        // App-managed copy first, then Homebrew/system installations
+        if let path = YtdlpManager.resolveExecutablePath() {
+            return path
         }
         
         let task = Process()
@@ -1479,7 +1472,7 @@ class Crawler: ObservableObject {
     
     private func downloadWithYtdlp(url: URL, targetFolder: URL, refererUrl: String? = nil, isAudioOnly: Bool = false) async -> YtdlpResult {
         guard let ytdlpPath = findYtdlpPath() else {
-            log("yt-dlp wurde nicht gefunden. Bitte installieren Sie es mit 'brew install yt-dlp' für Plattform-Downloads.", type: .warning)
+            log("yt-dlp wurde nicht gefunden. Bitte unter 'System-Werkzeuge' auf 'yt-dlp einrichten' klicken.", type: .warning)
             return .failed
         }
         
@@ -1573,6 +1566,9 @@ class Crawler: ObservableObject {
                                 if trimmed.contains("Video has been deleted") || trimmed.contains("Unable to extract hash") || trimmed.contains("This video has been removed") || trimmed.contains("Video has been removed") {
                                     log("[Video-Status] Das Video wurde vom Anbieter gelöscht oder ist nicht mehr verfügbar.", type: .warning)
                                 }
+                                if trimmed.contains("Confirm you are on the latest version") {
+                                    log("[Update-Hinweis] Bitte unter 'System-Werkzeuge' yt-dlp aktualisieren und erneut versuchen.", type: .warning)
+                                }
                                 log("[yt-dlp-Fehler] \(trimmed)", type: .error)
                             } else if trimmed.contains("WARNING:") {
                                 log("[yt-dlp-Warnung] \(trimmed)", type: .warning)
@@ -1606,6 +1602,9 @@ class Crawler: ObservableObject {
                             }
                             if trimmed.contains("Video has been deleted") || trimmed.contains("Unable to extract hash") || trimmed.contains("This video has been removed") || trimmed.contains("Video has been removed") {
                                 log("[Video-Status] Das Video wurde vom Anbieter gelöscht oder ist nicht mehr verfügbar.", type: .warning)
+                            }
+                            if trimmed.contains("Confirm you are on the latest version") {
+                                log("[Update-Hinweis] Bitte unter 'System-Werkzeuge' yt-dlp aktualisieren und erneut versuchen.", type: .warning)
                             }
                             log("[yt-dlp-Fehler] \(trimmed)", type: .error)
                         } else if trimmed.contains("WARNING:") {

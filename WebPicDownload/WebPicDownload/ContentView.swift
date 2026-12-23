@@ -132,10 +132,9 @@ struct ContentView: View {
     @State private var maxConcurrentAudioDownloads = 4
     
     // Dependency variables
+    @ObservedObject private var ytdlpManager = YtdlpManager.shared
     @State private var brewInstalled = false
-    @State private var ytdlpInstalled = false
     @State private var ffmpegInstalled = false
-    @State private var impersonationInstalled = false
     @State private var isInstallingDependencies = false
     
     // Process variables
@@ -192,8 +191,28 @@ struct ContentView: View {
                     
                     // Dependency Status Card
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(loc("System-Werkzeuge", "System Tools"))
-                            .font(.headline)
+                        HStack {
+                            Text(loc("System-Werkzeuge", "System Tools"))
+                                .font(.headline)
+                            Spacer()
+                            if ytdlpManager.isChecking {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Button(action: {
+                                    Task {
+                                        await ytdlpManager.refresh(checkForUpdates: true)
+                                    }
+                                }) {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundColor(.secondary)
+                                .disabled(ytdlpManager.isUpdating)
+                                .help(loc("Auf yt-dlp-Updates prüfen", "Check for yt-dlp updates"))
+                            }
+                        }
                         
                         HStack(spacing: 12) {
                             HStack(spacing: 4) {
@@ -202,44 +221,128 @@ struct ContentView: View {
                                 Text("Homebrew")
                             }
                             HStack(spacing: 4) {
-                                Image(systemName: ytdlpInstalled ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                    .foregroundColor(ytdlpInstalled ? .green : .red)
-                                Text("yt-dlp")
+                                Image(systemName: ytdlpManager.isInstalled ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                    .foregroundColor(ytdlpManager.isInstalled ? .green : .red)
+                                if let ver = ytdlpManager.installedVersion {
+                                    let srcLabel = ytdlpManager.source == .managed ? "App" : "Homebrew"
+                                    Text("yt-dlp \(ver) (\(srcLabel))")
+                                } else {
+                                    Text("yt-dlp")
+                                }
                             }
+                            .help(ytdlpManager.source == .managed
+                                  ? loc("Eigenständige yt-dlp-Version der App (mit curl_cffi).", "App-managed standalone yt-dlp copy (includes curl_cffi).")
+                                  : loc("Nutzt derzeit die Homebrew-Installation als Fallback.", "Currently using the Homebrew installation as fallback."))
                             HStack(spacing: 4) {
                                 Image(systemName: ffmpegInstalled ? "checkmark.circle.fill" : "xmark.circle.fill")
                                     .foregroundColor(ffmpegInstalled ? .green : .red)
                                 Text("ffmpeg")
                             }
                             HStack(spacing: 4) {
-                                Image(systemName: impersonationInstalled ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                    .foregroundColor(impersonationInstalled ? .green : .orange)
+                                Image(systemName: ytdlpManager.impersonationAvailable ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                    .foregroundColor(ytdlpManager.impersonationAvailable ? .green : .orange)
                                 Text(loc("Anti-Bot (curl-cffi)", "Anti-Bot (curl-cffi)"))
                             }
                             .help(loc("Ermöglicht das Umgehen von Cloudflare-Bot-Schutz auf Video-Websites.", "Enables bypassing Cloudflare anti-bot challenges on video websites."))
                         }
                         .font(.caption)
                         
-                        if !ytdlpInstalled || !ffmpegInstalled || !impersonationInstalled {
-                            Button(action: installDependencies) {
-                                HStack {
-                                    if isInstallingDependencies {
-                                        ProgressView()
-                                            .controlSize(.small)
-                                            .padding(.trailing, 5)
-                                        Text(loc("Installiere...", "Installing..."))
-                                    } else {
-                                        Image(systemName: "square.and.arrow.down")
-                                        Text(!ytdlpInstalled || !ffmpegInstalled ? loc("Fehlende Tools installieren", "Install Missing Tools") : loc("Anti-Bot (curl-cffi) installieren", "Install Anti-Bot (curl-cffi)"))
+                        if ytdlpManager.isUpdating {
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text(ytdlpManager.updateStatus ?? loc("Aktualisiere yt-dlp...", "Updating yt-dlp..."))
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        } else if ytdlpManager.updateAvailable, let latest = ytdlpManager.latestVersion {
+                            HStack(spacing: 8) {
+                                Image(systemName: "arrow.down.circle.fill")
+                                    .foregroundColor(.orange)
+                                Text(loc("Neue yt-dlp-Version verfügbar: \(latest)", "New yt-dlp version available: \(latest)"))
+                                    .font(.caption)
+                                Spacer()
+                                Button(loc("yt-dlp aktualisieren", "Update yt-dlp")) {
+                                    Task {
+                                        await ytdlpManager.installOrUpdate { msg, type in
+                                            addLog(msg, type: type)
+                                        }
                                     }
                                 }
+                                .controlSize(.small)
                             }
-                            .disabled(isInstallingDependencies || !brewInstalled)
-                            
-                            if !brewInstalled {
-                                Text(loc("Homebrew fehlt. Bitte installieren Sie es zuerst von brew.sh", "Homebrew is missing. Please install it first from brew.sh"))
-                                    .font(.caption)
-                                    .foregroundColor(.red)
+                        } else if ytdlpManager.source == .none {
+                            Button(action: {
+                                Task {
+                                    await ytdlpManager.installOrUpdate { msg, type in
+                                        addLog(msg, type: type)
+                                    }
+                                }
+                            }) {
+                                HStack {
+                                    Image(systemName: "square.and.arrow.down")
+                                    Text(loc("yt-dlp einrichten (inkl. Anti-Bot)", "Set up yt-dlp (incl. Anti-Bot)"))
+                                }
+                            }
+                            .controlSize(.small)
+                        } else if ytdlpManager.source == .homebrew {
+                            HStack(spacing: 8) {
+                                if ytdlpManager.newerReleaseThanInstalled, let latest = ytdlpManager.latestVersion {
+                                    Image(systemName: "arrow.down.circle.fill")
+                                        .foregroundColor(.orange)
+                                    Text(loc("Neuere Version verfügbar: \(latest) (empfohlen: eigene App-Version)", "Newer version available: \(latest) (recommended: app-managed copy)"))
+                                        .font(.caption)
+                                } else {
+                                    Text(loc("Fallback aktiv (Homebrew). Empfohlen: eigene App-Version.", "Fallback active (Homebrew). Recommended: app-managed copy."))
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                Button(loc("Eigene Version installieren", "Install app copy")) {
+                                    Task {
+                                        await ytdlpManager.installOrUpdate { msg, type in
+                                            addLog(msg, type: type)
+                                        }
+                                    }
+                                }
+                                .controlSize(.small)
+                            }
+                        } else if let latest = ytdlpManager.latestVersion, let installed = ytdlpManager.installedVersion,
+                                  YtdlpManager.compareVersions(installed, latest) != .orderedAscending {
+                            Text(loc("yt-dlp ist aktuell (\(installed)).", "yt-dlp is up to date (\(installed))."))
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                        
+                        if let err = ytdlpManager.lastError {
+                            Text(err)
+                                .font(.caption2)
+                                .foregroundColor(.orange)
+                        }
+                        
+                        if !ffmpegInstalled {
+                            HStack(spacing: 8) {
+                                Button(action: installDependencies) {
+                                    HStack {
+                                        if isInstallingDependencies {
+                                            ProgressView()
+                                                .controlSize(.small)
+                                                .padding(.trailing, 5)
+                                            Text(loc("Installiere...", "Installing..."))
+                                        } else {
+                                            Image(systemName: "square.and.arrow.down")
+                                            Text(loc("ffmpeg installieren", "Install ffmpeg"))
+                                        }
+                                    }
+                                }
+                                .controlSize(.small)
+                                .disabled(isInstallingDependencies || !brewInstalled)
+                                
+                                if !brewInstalled {
+                                    Text(loc("Homebrew fehlt (brew.sh).", "Homebrew missing (brew.sh)."))
+                                        .font(.caption)
+                                        .foregroundColor(.red)
+                                }
                             }
                         }
                     }
@@ -1069,54 +1172,16 @@ struct ContentView: View {
         let paths = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
         
         self.brewInstalled = paths.contains { fileManager.fileExists(atPath: "\($0)/brew") }
-        self.ytdlpInstalled = paths.contains { fileManager.fileExists(atPath: "\($0)/yt-dlp") }
         self.ffmpegInstalled = paths.contains { fileManager.fileExists(atPath: "\($0)/ffmpeg") }
         
-        if self.ytdlpInstalled {
-            checkImpersonation()
-        } else {
-            self.impersonationInstalled = false
-        }
-    }
-    
-    private func findYtdlpExecutable() -> String? {
-        let standardPaths = ["/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp", "/usr/bin/yt-dlp", "/bin/yt-dlp"]
-        return standardPaths.first { FileManager.default.fileExists(atPath: $0) }
-    }
-    
-    private func findYtdlpPython() -> String? {
-        guard let ytdlpPath = findYtdlpExecutable() else { return nil }
-        let realUrl = URL(fileURLWithPath: ytdlpPath).resolvingSymlinksInPath()
-        guard let content = try? String(contentsOf: realUrl, encoding: .utf8) else { return nil }
-        guard let firstLine = content.components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespacesAndNewlines),
-              firstLine.hasPrefix("#!") else { return nil }
-        let pyPath = String(firstLine.dropFirst(2)).trimmingCharacters(in: .whitespacesAndNewlines)
-        if FileManager.default.fileExists(atPath: pyPath) {
-            return pyPath
-        }
-        return nil
-    }
-    
-    private func checkImpersonation() {
-        guard let ytdlpPath = findYtdlpExecutable() else { return }
-        Task.detached {
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: ytdlpPath)
-            task.arguments = ["--list-impersonate-targets"]
-            var env = ProcessInfo.processInfo.environment
-            let currentPath = env["PATH"] ?? ""
-            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + currentPath
-            task.environment = env
-            let pipe = Pipe()
-            task.standardOutput = pipe
-            try? task.run()
-            task.waitUntilExit()
-            if let data = try? pipe.fileHandleForReading.readToEnd(),
-               let output = String(data: data, encoding: .utf8) {
-                let available = output.contains("curl_cffi") && !output.contains("(unavailable)")
-                DispatchQueue.main.async {
-                    self.impersonationInstalled = available
-                }
+        Task {
+            await ytdlpManager.refresh(checkForUpdates: true)
+            if ytdlpManager.updateAvailable, let latest = ytdlpManager.latestVersion {
+                addLog(loc("Neue yt-dlp-Version verfügbar: \(latest) (installiert: \(ytdlpManager.installedVersion ?? "?")). Zum Aktualisieren unter 'System-Werkzeuge' klicken.",
+                           "New yt-dlp version available: \(latest) (installed: \(ytdlpManager.installedVersion ?? "?")). Click update under 'System Tools'."), type: .info)
+            } else if ytdlpManager.source == .homebrew && ytdlpManager.newerReleaseThanInstalled, let latest = ytdlpManager.latestVersion {
+                addLog(loc("Neuere yt-dlp-Version verfügbar: \(latest) (Homebrew: \(ytdlpManager.installedVersion ?? "?")). Empfehlung: eigene App-Version unter 'System-Werkzeuge' installieren.",
+                           "Newer yt-dlp version available: \(latest) (Homebrew: \(ytdlpManager.installedVersion ?? "?")). Recommended: install the app-managed copy under 'System Tools'."), type: .info)
             }
         }
     }
@@ -1129,25 +1194,21 @@ struct ContentView: View {
     
     private func installDependencies() {
         guard let brewPath = getBrewPath() else {
-            addLog("Homebrew wurde nicht gefunden. Bitte installieren Sie Homebrew von https://brew.sh", type: .warning)
+            addLog(loc("Homebrew wurde nicht gefunden. Bitte installieren Sie Homebrew von https://brew.sh",
+                       "Homebrew was not found. Please install Homebrew from https://brew.sh"), type: .warning)
             return
         }
         
         isInstallingDependencies = true
         
         Task {
-            // 1. Install missing brew packages if needed
-            if !ytdlpInstalled || !ffmpegInstalled {
-                addLog("Starte automatische Installation von yt-dlp und ffmpeg über Homebrew...", type: .info)
+            if !ffmpegInstalled {
+                addLog(loc("Starte Installation von ffmpeg über Homebrew...", "Starting ffmpeg installation via Homebrew..."), type: .info)
                 
                 let task = Process()
                 task.executableURL = URL(fileURLWithPath: brewPath)
-                task.arguments = ["install", "yt-dlp", "ffmpeg"]
-                
-                var env = ProcessInfo.processInfo.environment
-                let currentPath = env["PATH"] ?? ""
-                env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + currentPath
-                task.environment = env
+                task.arguments = ["install", "ffmpeg"]
+                task.environment = YtdlpManager.processEnvironment()
                 
                 let pipe = Pipe()
                 task.standardOutput = pipe
@@ -1171,60 +1232,19 @@ struct ContentView: View {
                     }
                     task.waitUntilExit()
                 } catch {
-                    addLog("Fehler beim Ausführen von brew: \(error.localizedDescription)", type: .error)
-                }
-            }
-            
-            // 2. Install curl_cffi into yt-dlp Python environment for Cloudflare Anti-Bot bypass
-            if let pyPath = findYtdlpPython() {
-                addLog("Installiere Cloudflare Anti-Bot-Modul (curl_cffi) für yt-dlp...", type: .info)
-                let pipTask = Process()
-                pipTask.executableURL = URL(fileURLWithPath: pyPath)
-                pipTask.arguments = ["-m", "pip", "install", "curl_cffi>=0.10.0,<=0.16.9"]
-                
-                var env = ProcessInfo.processInfo.environment
-                let currentPath = env["PATH"] ?? ""
-                env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + currentPath
-                pipTask.environment = env
-                
-                let pipPipe = Pipe()
-                pipTask.standardOutput = pipPipe
-                pipTask.standardError = pipPipe
-                let pipHandle = pipPipe.fileHandleForReading
-                
-                do {
-                    try pipTask.run()
-                    while pipTask.isRunning {
-                        if let data = try? pipHandle.read(upToCount: 512), !data.isEmpty,
-                           let output = String(data: data, encoding: .utf8) {
-                            let lines = output.components(separatedBy: .newlines)
-                            for line in lines {
-                                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                                if !trimmed.isEmpty && (trimmed.contains("Successfully") || trimmed.contains("Requirement") || trimmed.contains("Installing")) {
-                                    addLog("[Anti-Bot] \(trimmed)", type: .info)
-                                }
-                            }
-                        }
-                        try? await Task.sleep(nanoseconds: 100_000_000)
-                    }
-                    pipTask.waitUntilExit()
-                    if pipTask.terminationStatus == 0 {
-                        addLog("Anti-Bot-Modul (curl_cffi) erfolgreich installiert!", type: .success)
-                    } else {
-                        addLog("Anti-Bot-Modul konnte nicht vollständig installiert werden (Exit-Code \(pipTask.terminationStatus)).", type: .warning)
-                    }
-                } catch {
-                    addLog("Fehler bei pip install curl_cffi: \(error.localizedDescription)", type: .warning)
+                    addLog(loc("Fehler beim Ausführen von brew: \(error.localizedDescription)",
+                               "Error running brew: \(error.localizedDescription)"), type: .error)
                 }
             }
             
             DispatchQueue.main.async {
                 self.isInstallingDependencies = false
                 self.checkDependencies()
-                if self.ytdlpInstalled && self.ffmpegInstalled {
-                    self.addLog("Installation erfolgreich abgeschlossen!", type: .success)
+                if self.ffmpegInstalled {
+                    self.addLog(loc("ffmpeg erfolgreich installiert!", "ffmpeg installed successfully!"), type: .success)
                 } else {
-                    self.addLog("Installation abgeschlossen. Bitte überprüfen Sie, ob Fehler aufgetreten sind.", type: .warning)
+                    self.addLog(loc("Installation abgeschlossen. Bitte überprüfen Sie, ob Fehler aufgetreten sind.",
+                                    "Installation finished. Please check if any errors occurred."), type: .warning)
                 }
             }
         }
