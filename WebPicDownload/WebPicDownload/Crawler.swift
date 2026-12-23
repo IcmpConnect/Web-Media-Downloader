@@ -117,6 +117,7 @@ class Crawler: ObservableObject {
     let isSearchMode: Bool
     let isListMode: Bool
     let useChromeCookies: Bool
+    let useJavaScriptMode: Bool
     let searchResultsLimit: Int
     let maxConcurrentImageDownloads: Int
     let maxConcurrentVideoDownloads: Int
@@ -149,6 +150,7 @@ class Crawler: ObservableObject {
         isSearchMode: Bool,
         isListMode: Bool,
         useChromeCookies: Bool,
+        useJavaScriptMode: Bool = false,
         searchResultsLimit: Int,
         maxConcurrentImageDownloads: Int = 4,
         maxConcurrentVideoDownloads: Int = 2,
@@ -170,6 +172,7 @@ class Crawler: ObservableObject {
         self.isSearchMode = isSearchMode
         self.isListMode = isListMode
         self.useChromeCookies = useChromeCookies
+        self.useJavaScriptMode = useJavaScriptMode
         self.searchResultsLimit = searchResultsLimit
         self.maxConcurrentImageDownloads = maxConcurrentImageDownloads
         self.maxConcurrentVideoDownloads = maxConcurrentVideoDownloads
@@ -417,6 +420,10 @@ class Crawler: ObservableObject {
             return
         }
         
+        var queuedUrls = Set(queue.map { $0.url.absoluteString })
+        var checkedSitemapHosts = Set<String>()
+        var checkedFeedUrls = Set<String>()
+        
         while !queue.isEmpty && !isCancelled {
             if isPaused {
                 try? await Task.sleep(nanoseconds: 500_000_000) // 0.5s
@@ -426,6 +433,7 @@ class Crawler: ObservableObject {
             let current = queue.removeFirst()
             let url = current.url
             let depth = current.depth
+            queuedUrls.remove(url.absoluteString)
             
             if visitedUrls.contains(url.absoluteString) { continue }
             visitedUrls.insert(url.absoluteString)
@@ -460,15 +468,46 @@ class Crawler: ObservableObject {
             }
             
             do {
-                let html = try await fetchHTML(from: url)
+                var html = try await fetchHTML(from: url)
+                if useJavaScriptMode && !isVideoPlatform && !isAudioPlatform {
+                    log("JavaScript-Modus: Rendere Seite im Hintergrund...", type: .info)
+                    if let renderedHtml = await JavaScriptRenderer.renderHTML(url: url), !renderedHtml.isEmpty {
+                        html = renderedHtml
+                    } else {
+                        log("JavaScript-Rendering fehlgeschlagen, verwende klassisches HTML.", type: .warning)
+                    }
+                }
                 
+                var suggestedNames: [URL: String] = extractSuggestedFilenames(from: html, baseUrl: url)
                 var mediaUrls = parseMediaUrls(from: html, baseUrl: url)
                 if downloadAudios || downloadVideos {
-                    let wixMediaUrls = await fetchWixFeaturesMediaUrls(from: html, baseUrl: url)
-                    if !wixMediaUrls.isEmpty {
+                    let wixResult = await fetchWixFeaturesMediaUrls(from: html, baseUrl: url)
+                    if !wixResult.urls.isEmpty {
                         let existing = Set(mediaUrls)
-                        for wixUrl in wixMediaUrls where !existing.contains(wixUrl) {
+                        for wixUrl in wixResult.urls where !existing.contains(wixUrl) {
                             mediaUrls.append(wixUrl)
+                        }
+                        for (k, v) in wixResult.names where suggestedNames[k] == nil {
+                            suggestedNames[k] = v
+                        }
+                    }
+                }
+                
+                // Discover RSS/Podcast feeds referenced on this page
+                if downloadAudios || downloadVideos {
+                    let feedUrls = extractRssFeedUrls(from: html, baseUrl: url)
+                    for feedUrl in feedUrls where !checkedFeedUrls.contains(feedUrl.absoluteString) {
+                        checkedFeedUrls.insert(feedUrl.absoluteString)
+                        let feedResult = await fetchRssFeedItems(from: feedUrl, baseUrl: url)
+                        if !feedResult.mediaUrls.isEmpty {
+                            log("RSS-Feed gefunden (\(feedUrl.lastPathComponent)): \(feedResult.mediaUrls.count) Medien-URLs.", type: .info)
+                            let existing = Set(mediaUrls)
+                            for mUrl in feedResult.mediaUrls where !existing.contains(mUrl) {
+                                mediaUrls.append(mUrl)
+                            }
+                            for (k, v) in feedResult.names where suggestedNames[k] == nil {
+                                suggestedNames[k] = v
+                            }
                         }
                     }
                 }
@@ -504,12 +543,14 @@ class Crawler: ObservableObject {
                         
                         if self.isCancelled { break }
                         
+                        let nameHint = suggestedNames[mediaUrl]
                         activeCount += 1
                         group.addTask {
                             await self.downloadFile(
                                 url: mediaUrl,
                                 targetFolder: pageFolder,
                                 refererUrl: url.absoluteString,
+                                suggestedName: nameHint,
                                 tracker: tracker
                             )
                         }
@@ -524,8 +565,19 @@ class Crawler: ObservableObject {
                 
                 // Follow links if depth < maxDepth
                 if depth < maxDepth {
-                    let links = parseLinks(from: html, baseUrl: url)
-                    for link in links {
+                    var discoveredLinks = parseLinks(from: html, baseUrl: url)
+                    
+                    // Check sitemap.xml once per host at depth 0
+                    if !isSearchMode && depth == 0, let host = url.host?.lowercased(), !checkedSitemapHosts.contains(host) {
+                        checkedSitemapHosts.insert(host)
+                        let sitemapLinks = await fetchSitemapLinks(for: url)
+                        if !sitemapLinks.isEmpty {
+                            log("Sitemap gefunden: \(sitemapLinks.count) zusätzliche Seiten-URLs ergänzt.", type: .info)
+                            discoveredLinks.append(contentsOf: sitemapLinks)
+                        }
+                    }
+                    
+                    for link in discoveredLinks {
                         let isHttp = link.scheme == "http" || link.scheme == "https"
                         let isSameHost: Bool
                         if isSearchMode {
@@ -540,7 +592,8 @@ class Crawler: ObservableObject {
                         
                         if isHttp && (followExternal || isSameHost) {
                             let linkStr = link.absoluteString
-                            if !visitedUrls.contains(linkStr) && !queue.contains(where: { $0.url.absoluteString == linkStr }) {
+                            if !visitedUrls.contains(linkStr) && !queuedUrls.contains(linkStr) {
+                                queuedUrls.insert(linkStr)
                                 queue.append((link, depth + 1))
                             }
                         }
@@ -594,14 +647,14 @@ class Crawler: ObservableObject {
         }
     }
     
-    private func fetchWixFeaturesMediaUrls(from html: String, baseUrl: URL) async -> [URL] {
+    private func fetchWixFeaturesMediaUrls(from html: String, baseUrl: URL) async -> (urls: [URL], names: [URL: String]) {
         guard html.contains("siteassets.parastorage.com/pages/pages/thunderbolt"),
               html.contains("thunderbolt-features") else {
-            return []
+            return ([], [:])
         }
         
         guard let linkRegex = try? NSRegularExpression(pattern: "<link\\b[^>]+>", options: [.caseInsensitive]) else {
-            return []
+            return ([], [:])
         }
         let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
         let linkTags = linkRegex.matches(in: html, options: [], range: nsRange).compactMap { match -> String? in
@@ -625,6 +678,7 @@ class Crawler: ObservableObject {
         }
         
         var extracted: [URL] = []
+        var names: [URL: String] = [:]
         for featureUrl in featureUrls {
             if isCancelled { break }
             do {
@@ -632,11 +686,176 @@ class Crawler: ObservableObject {
                 let normalizedJson = jsonText.replacingOccurrences(of: "\\/", with: "/")
                 let found = parseMediaUrls(from: normalizedJson, baseUrl: baseUrl)
                 extracted.append(contentsOf: found)
+                
+                // Extract readable track names from Wix MusicPlayer playlists
+                if let data = jsonText.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: data) {
+                    Self.collectWixTrackNames(from: obj, baseUrl: baseUrl, into: &names)
+                }
             } catch {
                 // Ignore individual feature JSON fetch errors
             }
         }
-        return extracted
+        return (extracted, names)
+    }
+    
+    private static func collectWixTrackNames(from value: Any, baseUrl: URL, into names: inout [URL: String]) {
+        if let dict = value as? [String: Any] {
+            if let urlStr = dict["url"] as? String,
+               let url = URL(string: urlStr, relativeTo: baseUrl)?.absoluteURL,
+               let trackName = dict["trackName"] as? String,
+               !trackName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let cleanTrack = trackName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let artist = dict["artistName"] as? String, !artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    names[url] = "\(artist.trimmingCharacters(in: .whitespacesAndNewlines)) - \(cleanTrack)"
+                } else {
+                    names[url] = cleanTrack
+                }
+            }
+            for (_, nested) in dict {
+                collectWixTrackNames(from: nested, baseUrl: baseUrl, into: &names)
+            }
+        } else if let array = value as? [Any] {
+            for item in array {
+                collectWixTrackNames(from: item, baseUrl: baseUrl, into: &names)
+            }
+        }
+    }
+    
+    private func extractSuggestedFilenames(from html: String, baseUrl: URL) -> [URL: String] {
+        var names: [URL: String] = [:]
+        
+        // 1. <a href="..." download="name.ext">
+        let aTags = (try? NSRegularExpression(pattern: "<a\\b[^>]+>", options: [.caseInsensitive]))?
+            .matches(in: html, options: [], range: NSRange(html.startIndex..<html.endIndex, in: html))
+            .compactMap { Range($0.range, in: html).map { String(html[$0]) } } ?? []
+        for tag in aTags {
+            if let href = extractMatches(in: tag, regex: "\\bhref=[\"']([^\"']+)[\"']").first,
+               let dlName = extractMatches(in: tag, regex: "\\bdownload=[\"']([^\"']+)[\"']").first,
+               !dlName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               let url = URL(string: href.replacingOccurrences(of: "&amp;", with: "&"), relativeTo: baseUrl)?.absoluteURL {
+                names[url] = dlName.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        
+        // 2. <audio src="..." title="...">
+        let audioTags = (try? NSRegularExpression(pattern: "<audio\\b[^>]+>", options: [.caseInsensitive]))?
+            .matches(in: html, options: [], range: NSRange(html.startIndex..<html.endIndex, in: html))
+            .compactMap { Range($0.range, in: html).map { String(html[$0]) } } ?? []
+        for tag in audioTags {
+            if let src = extractMatches(in: tag, regex: "\\b(?:src|data-src)=[\"']([^\"']+)[\"']").first,
+               let title = extractMatches(in: tag, regex: "\\btitle=[\"']([^\"']+)[\"']").first,
+               !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               let url = URL(string: src.replacingOccurrences(of: "&amp;", with: "&"), relativeTo: baseUrl)?.absoluteURL {
+                names[url] = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        
+        // 3. JSON-LD contentUrl paired with name / headline
+        let ldBlocks = extractMatches(in: html, regex: "<script[^>]+type=[\"']application/ld\\+json[\"'][^>]*>([\\s\\S]*?)</script>")
+        func collectLdNames(_ value: Any) {
+            if let dict = value as? [String: Any] {
+                if let contentUrl = dict["contentUrl"] as? String,
+                   let url = URL(string: contentUrl, relativeTo: baseUrl)?.absoluteURL,
+                   let title = (dict["name"] as? String) ?? (dict["headline"] as? String),
+                   !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    names[url] = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                for (_, nested) in dict {
+                    collectLdNames(nested)
+                }
+            } else if let array = value as? [Any] {
+                for item in array {
+                    collectLdNames(item)
+                }
+            }
+        }
+        for block in ldBlocks {
+            if let data = block.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
+               let json = try? JSONSerialization.jsonObject(with: data) {
+                collectLdNames(json)
+            }
+        }
+        
+        return names
+    }
+    
+    private func extractRssFeedUrls(from html: String, baseUrl: URL) -> [URL] {
+        guard let linkRegex = try? NSRegularExpression(pattern: "<link\\b[^>]+>", options: [.caseInsensitive]) else {
+            return []
+        }
+        let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
+        var feeds: [URL] = []
+        for match in linkRegex.matches(in: html, options: [], range: nsRange) {
+            guard let range = Range(match.range, in: html) else { continue }
+            let tag = String(html[range]).lowercased()
+            guard tag.contains("application/rss+xml") || tag.contains("application/atom+xml") else { continue }
+            if let href = extractMatches(in: String(html[range]), regex: "\\bhref=[\"']([^\"']+)[\"']").first {
+                let unescaped = href.replacingOccurrences(of: "&amp;", with: "&")
+                if let url = URL(string: unescaped, relativeTo: baseUrl)?.absoluteURL {
+                    feeds.append(url)
+                }
+            }
+        }
+        return feeds
+    }
+    
+    private func fetchRssFeedItems(from feedUrl: URL, baseUrl: URL) async -> (mediaUrls: [URL], names: [URL: String]) {
+        guard let xml = try? await fetchHTML(from: feedUrl) else { return ([], [:]) }
+        var mediaUrls: [URL] = []
+        var names: [URL: String] = [:]
+        
+        let itemRegex = try? NSRegularExpression(pattern: "<item\\b[^>]*>([\\s\\S]*?)</item>", options: [.caseInsensitive])
+        let nsRange = NSRange(xml.startIndex..<xml.endIndex, in: xml)
+        let items = itemRegex?.matches(in: xml, options: [], range: nsRange).compactMap {
+            Range($0.range(at: 1), in: xml).map { String(xml[$0]) }
+        } ?? []
+        
+        for item in items {
+            let rawTitle = extractMatches(in: item, regex: "<title>(?:<!\\[CDATA\\[)?([\\s\\S]*?)(?:\\]\\]>)?</title>").first?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let enclosures = extractMatches(in: item, regex: "<enclosure[^>]+\\burl=[\"']([^\"']+)[\"']")
+            for enc in enclosures {
+                let unescaped = enc.replacingOccurrences(of: "&amp;", with: "&")
+                if let u = URL(string: unescaped, relativeTo: baseUrl)?.absoluteURL {
+                    let isAud = downloadAudios && hasAudioExtension(url: u)
+                    let isVid = downloadVideos && hasVideoExtension(url: u)
+                    if isAud || isVid {
+                        mediaUrls.append(u)
+                        if let title = rawTitle, !title.isEmpty {
+                            names[u] = title
+                        }
+                    }
+                }
+            }
+        }
+        return (mediaUrls, names)
+    }
+    
+    private func fetchSitemapLinks(for pageUrl: URL, limit: Int = 500) async -> [URL] {
+        guard var components = URLComponents(url: pageUrl, resolvingAgainstBaseURL: false) else { return [] }
+        components.path = "/sitemap.xml"
+        components.query = nil
+        components.fragment = nil
+        guard let sitemapUrl = components.url else { return [] }
+        
+        guard let xml = try? await fetchHTML(from: sitemapUrl),
+              xml.lowercased().contains("<loc>") else {
+            return []
+        }
+        
+        let locs = extractMatches(in: xml, regex: "<loc>\\s*([^<]+?)\\s*</loc>")
+        var result: [URL] = []
+        for raw in locs {
+            let clean = raw.replacingOccurrences(of: "&amp;", with: "&").trimmingCharacters(in: .whitespacesAndNewlines)
+            if clean.lowercased().hasSuffix(".xml") { continue }
+            guard let u = URL(string: clean) else { continue }
+            if !hasImageExtension(url: u) && !hasAudioExtension(url: u) && !hasVideoExtension(url: u) && !hasDocumentExtension(url: u) {
+                result.append(u)
+                if result.count >= limit { break }
+            }
+        }
+        return result
     }
     
     private func extractMatches(in html: String, regex: String) -> [String] {
@@ -1085,7 +1304,7 @@ class Crawler: ObservableObject {
         await processMediaPlatformItem(url: url, jobTargetFolder: jobTargetFolder, tracker: tracker, isAudioOnly: false)
     }
     
-    private func downloadFile(url: URL, targetFolder: URL, refererUrl: String?, tracker: DownloadTracker) async {
+    private func downloadFile(url: URL, targetFolder: URL, refererUrl: String?, suggestedName: String? = nil, tracker: DownloadTracker) async {
         let urlStr = url.absoluteString
         if await tracker.isUrlDownloaded(urlStr) {
             log("Übersprungen: Bereits heruntergeladen (Verlauf) - URL: \(urlStr)", type: .info)
@@ -1178,14 +1397,17 @@ class Crawler: ObservableObject {
                 }
             }
             
-            // GET request
+            // GET request streamed directly to disk
             var getRequest = URLRequest(url: url)
             getRequest.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
             if let ref = refererUrl {
                 getRequest.setValue(ref, forHTTPHeaderField: "Referer")
             }
             
-            let (data, response) = try await URLSession.shared.data(for: getRequest)
+            let (tempUrl, response) = try await URLSession.shared.download(for: getRequest)
+            defer {
+                try? FileManager.default.removeItem(at: tempUrl)
+            }
             guard let httpResponse = response as? HTTPURLResponse else { return }
             
             guard httpResponse.statusCode == 200 else {
@@ -1194,7 +1416,8 @@ class Crawler: ObservableObject {
                 return
             }
             
-            let actualSize = Int64(data.count)
+            let fileAttrs = try? FileManager.default.attributesOfItem(atPath: tempUrl.path)
+            let actualSize = (fileAttrs?[.size] as? Int64) ?? 0
             let isActualVid = downloadVideos && ((httpResponse.mimeType?.hasPrefix("video/") ?? false) || self.hasVideoExtension(url: url))
             let finalMinSizeBytes: Int64
             if isActualVid && minVideoSizeMB > 0 {
@@ -1219,11 +1442,10 @@ class Crawler: ObservableObject {
                 return
             }
             
-            // Duplicate content checking (MD5)
+            // Duplicate content checking (streaming chunked MD5)
             var hashString: String? = nil
             if preventDuplicates {
-                let hash = Insecure.MD5.hash(data: data)
-                let computedHash = hash.map { String(format: "%02hhx", $0) }.joined()
+                let computedHash = try await Self.computeMD5(of: tempUrl)
                 
                 if await tracker.isHashDownloaded(computedHash) {
                     log("Übersprungen: Dateiinhalt ist ein Duplikat (MD5: \(computedHash)) - URL: \(urlStr)", type: .info)
@@ -1235,11 +1457,23 @@ class Crawler: ObservableObject {
             
             let label = isVid ? "Video" : (isAud ? "Audio" : (isDoc ? "Dokument" : "Bild"))
             let ext = getExtension(fromMime: finalMime, url: url, isVideo: isVid, isDocument: isDoc, isAudio: isAud)
-            var baseName = getFilename(from: url)
-            if !baseName.lowercased().hasSuffix(ext) {
+            let headerFilename = Self.extractContentDispositionFilename(from: httpResponse.value(forHTTPHeaderField: "Content-Disposition"))
+            var baseName: String
+            if let suggested = suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines), !suggested.isEmpty {
+                baseName = suggested
+            } else if let headerName = headerFilename, !headerName.isEmpty {
+                baseName = headerName
+            } else {
+                baseName = getFilename(from: url)
+            }
+            if !baseName.lowercased().hasSuffix(ext.lowercased()) {
                 baseName += ext
             }
             baseName = sanitizeFilename(baseName)
+            if baseName.count > 180 {
+                let truncated = String(baseName.prefix(180 - ext.count))
+                baseName = truncated + ext
+            }
             
             // Lazy directory creation
             try FileManager.default.createDirectory(at: targetFolder, withIntermediateDirectories: true, attributes: nil)
@@ -1253,7 +1487,11 @@ class Crawler: ObservableObject {
                 counter += 1
             }
             
-            try data.write(to: fileUrl)
+            do {
+                try FileManager.default.moveItem(at: tempUrl, to: fileUrl)
+            } catch {
+                try FileManager.default.copyItem(at: tempUrl, to: fileUrl)
+            }
             
             log("Gespeichert: \(label) - \(fileUrl.lastPathComponent) (\(actualSize / 1024) KB)", type: .success)
             await tracker.recordSuccess(url: urlStr, hash: hashString, bytes: actualSize)
@@ -1265,6 +1503,42 @@ class Crawler: ObservableObject {
                 removeDirectoryIfEmpty(at: targetFolder)
             }
         }
+    }
+    
+    private static func computeMD5(of fileUrl: URL) async throws -> String {
+        try await Task.detached(priority: .utility) {
+            let handle = try FileHandle(forReadingFrom: fileUrl)
+            defer { try? handle.close() }
+            var hasher = Insecure.MD5()
+            while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
+                hasher.update(data: chunk)
+            }
+            return hasher.finalize().map { String(format: "%02hhx", $0) }.joined()
+        }.value
+    }
+    
+    private static func extractContentDispositionFilename(from header: String?) -> String? {
+        guard let header, !header.isEmpty else { return nil }
+        // RFC 5987: filename*=UTF-8''encoded%20name.mp3
+        if let starRange = header.range(of: "filename*=", options: .caseInsensitive) {
+            var value = String(header[starRange.upperBound...])
+            if let semi = value.firstIndex(of: ";") { value = String(value[..<semi]) }
+            value = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let tick = value.range(of: "''") {
+                let encoded = String(value[tick.upperBound...])
+                if let decoded = encoded.removingPercentEncoding, !decoded.isEmpty {
+                    return decoded
+                }
+            }
+        }
+        // Standard: filename="name.mp3" or filename=name.mp3
+        if let range = header.range(of: "filename=", options: .caseInsensitive) {
+            var value = String(header[range.upperBound...])
+            if let semi = value.firstIndex(of: ";") { value = String(value[..<semi]) }
+            value = value.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'")))
+            if !value.isEmpty { return value }
+        }
+        return nil
     }
     
     private func getExtension(fromMime mime: String, url: URL, isVideo: Bool, isDocument: Bool, isAudio: Bool = false) -> String {
@@ -1690,7 +1964,76 @@ class Crawler: ObservableObject {
         
         let fileHandle = pipe.fileHandleForReading
         let startTime = Date()
-        var wasSkippedMinSize = false
+        
+        final class OutputState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var pendingBuffer = ""
+            private var skippedMinSize = false
+            private var lastProgressLogTime: TimeInterval = 0
+            
+            func appendAndDrainLines(_ chunk: String) -> [String] {
+                lock.withLock {
+                    pendingBuffer += chunk
+                    let parts = pendingBuffer.components(separatedBy: CharacterSet.newlines)
+                    guard parts.count > 1 else { return [] }
+                    pendingBuffer = parts.last ?? ""
+                    return Array(parts.dropLast())
+                }
+            }
+            
+            func flushRemaining(extra: String?) -> (lines: [String], skipped: Bool) {
+                lock.withLock {
+                    if let extra { pendingBuffer += extra }
+                    let lines = pendingBuffer.components(separatedBy: CharacterSet.newlines)
+                    pendingBuffer = ""
+                    return (lines, skippedMinSize)
+                }
+            }
+            
+            func markSkippedMinSize() {
+                lock.withLock { skippedMinSize = true }
+            }
+            
+            func shouldLogProgress(force: Bool, now: TimeInterval) -> Bool {
+                lock.withLock {
+                    if force || now - lastProgressLogTime > 1.5 {
+                        lastProgressLogTime = now
+                        return true
+                    }
+                    return false
+                }
+            }
+        }
+        
+        let outputState = OutputState()
+        let processLine: @Sendable (String) -> Void = { [weak self] rawLine in
+            guard let self else { return }
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            if trimmed.contains("File is smaller than min-filesize") || trimmed.contains("is smaller than min-filesize") {
+                outputState.markSkippedMinSize()
+            }
+            if trimmed.contains("ERROR:") {
+                if trimmed.contains("Cloudflare anti-bot challenge") {
+                    self.log("[Cloudflare-Schutz] Website erfordert Anti-Bot-Impersonation (curl_cffi). Bitte unter System-Werkzeuge installieren.", type: .warning)
+                }
+                if trimmed.contains("Video has been deleted") || trimmed.contains("Unable to extract hash") || trimmed.contains("This video has been removed") || trimmed.contains("Video has been removed") {
+                    self.log("[Video-Status] Das Video wurde vom Anbieter gelöscht oder ist nicht mehr verfügbar.", type: .warning)
+                }
+                if trimmed.contains("Confirm you are on the latest version") {
+                    self.log("[Update-Hinweis] Bitte unter 'System-Werkzeuge' yt-dlp aktualisieren und erneut versuchen.", type: .warning)
+                }
+                self.log("[yt-dlp-Fehler] \(trimmed)", type: .error)
+            } else if trimmed.contains("WARNING:") {
+                self.log("[yt-dlp-Warnung] \(trimmed)", type: .warning)
+            } else if trimmed.hasPrefix("[download]") && trimmed.contains("%") {
+                if outputState.shouldLogProgress(force: trimmed.contains("100%"), now: Date().timeIntervalSince1970) {
+                    self.log("[yt-dlp] \(trimmed)", type: .ytdlp)
+                }
+            } else {
+                self.log("[yt-dlp] \(trimmed)", type: .ytdlp)
+            }
+        }
         
         do {
             guard registerActiveProcess(task) else {
@@ -1698,89 +2041,46 @@ class Crawler: ObservableObject {
             }
             
             defer {
+                fileHandle.readabilityHandler = nil
                 unregisterActiveProcess(task)
+            }
+            
+            fileHandle.readabilityHandler = { handle in
+                let data = handle.availableData
+                if data.isEmpty {
+                    handle.readabilityHandler = nil
+                    return
+                }
+                guard let chunk = String(data: data, encoding: .utf8) else { return }
+                let completeLines = outputState.appendAndDrainLines(chunk)
+                for line in completeLines {
+                    processLine(line)
+                }
             }
             
             try task.run()
             
-            var lastProgressLogTime: TimeInterval = 0
             while task.isRunning {
                 if isCancelled {
                     task.terminate()
+                    fileHandle.readabilityHandler = nil
                     log("yt-dlp Prozess abgebrochen.", type: .warning)
                     removeDirectoryIfEmpty(at: targetFolder)
                     return .failed
                 }
-                
-                if let data = try? fileHandle.read(upToCount: 512), !data.isEmpty,
-                   let output = String(data: data, encoding: .utf8) {
-                    let lines = output.components(separatedBy: .newlines)
-                    for line in lines {
-                        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !trimmed.isEmpty {
-                            if trimmed.contains("File is smaller than min-filesize") || trimmed.contains("is smaller than min-filesize") {
-                                wasSkippedMinSize = true
-                            }
-                            if trimmed.contains("ERROR:") {
-                                if trimmed.contains("Cloudflare anti-bot challenge") {
-                                    log("[Cloudflare-Schutz] Website erfordert Anti-Bot-Impersonation (curl_cffi). Bitte unter System-Werkzeuge installieren.", type: .warning)
-                                }
-                                if trimmed.contains("Video has been deleted") || trimmed.contains("Unable to extract hash") || trimmed.contains("This video has been removed") || trimmed.contains("Video has been removed") {
-                                    log("[Video-Status] Das Video wurde vom Anbieter gelöscht oder ist nicht mehr verfügbar.", type: .warning)
-                                }
-                                if trimmed.contains("Confirm you are on the latest version") {
-                                    log("[Update-Hinweis] Bitte unter 'System-Werkzeuge' yt-dlp aktualisieren und erneut versuchen.", type: .warning)
-                                }
-                                log("[yt-dlp-Fehler] \(trimmed)", type: .error)
-                            } else if trimmed.contains("WARNING:") {
-                                log("[yt-dlp-Warnung] \(trimmed)", type: .warning)
-                            } else if trimmed.hasPrefix("[download]") && trimmed.contains("%") {
-                                let now = Date().timeIntervalSince1970
-                                if trimmed.contains("100%") || now - lastProgressLogTime > 1.5 {
-                                    lastProgressLogTime = now
-                                    log("[yt-dlp] \(trimmed)", type: .ytdlp)
-                                }
-                            } else {
-                                log("[yt-dlp] \(trimmed)", type: .ytdlp)
-                            }
-                        }
-                    }
-                }
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
             
-            if let remainingData = try? fileHandle.readToEnd(), !remainingData.isEmpty,
-               let output = String(data: remainingData, encoding: .utf8) {
-                let lines = output.components(separatedBy: .newlines)
-                for line in lines {
-                    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
-                        if trimmed.contains("File is smaller than min-filesize") || trimmed.contains("is smaller than min-filesize") {
-                            wasSkippedMinSize = true
-                        }
-                        if trimmed.contains("ERROR:") {
-                            if trimmed.contains("Cloudflare anti-bot challenge") {
-                                log("[Cloudflare-Schutz] Website erfordert Anti-Bot-Impersonation (curl_cffi). Bitte unter System-Werkzeuge installieren.", type: .warning)
-                            }
-                            if trimmed.contains("Video has been deleted") || trimmed.contains("Unable to extract hash") || trimmed.contains("This video has been removed") || trimmed.contains("Video has been removed") {
-                                log("[Video-Status] Das Video wurde vom Anbieter gelöscht oder ist nicht mehr verfügbar.", type: .warning)
-                            }
-                            if trimmed.contains("Confirm you are on the latest version") {
-                                log("[Update-Hinweis] Bitte unter 'System-Werkzeuge' yt-dlp aktualisieren und erneut versuchen.", type: .warning)
-                            }
-                            log("[yt-dlp-Fehler] \(trimmed)", type: .error)
-                        } else if trimmed.contains("WARNING:") {
-                            log("[yt-dlp-Warnung] \(trimmed)", type: .warning)
-                        } else {
-                            log("[yt-dlp] \(trimmed)", type: .ytdlp)
-                        }
-                    }
-                }
+            task.waitUntilExit()
+            fileHandle.readabilityHandler = nil
+            
+            let tail = (try? fileHandle.readToEnd()).flatMap { $0.isEmpty ? nil : String(data: $0, encoding: .utf8) }
+            let finalState = outputState.flushRemaining(extra: tail)
+            for line in finalState.lines {
+                processLine(line)
             }
             
-            task.waitUntilExit()
-            
-            if wasSkippedMinSize {
+            if finalState.skipped {
                 log("Übersprungen: Video ist kleiner als Mindestgröße (\(Int(minVideoSizeMB)) MB).", type: .info)
                 removeDirectoryIfEmpty(at: targetFolder)
                 return .skippedMinSize
