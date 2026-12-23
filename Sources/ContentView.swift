@@ -134,6 +134,7 @@ struct ContentView: View {
     
     // Dependency variables
     @ObservedObject private var ytdlpManager = YtdlpManager.shared
+    @ObservedObject private var appUpdateChecker = AppUpdateChecker.shared
     @State private var brewInstalled = false
     @State private var ffmpegInstalled = false
     @State private var isInstallingDependencies = false
@@ -343,6 +344,23 @@ struct ContentView: View {
                                     Text(loc("Homebrew fehlt (brew.sh).", "Homebrew missing (brew.sh)."))
                                         .font(.caption)
                                         .foregroundColor(.red)
+                                }
+                            }
+                        }
+                        if appUpdateChecker.updateAvailable, let latest = appUpdateChecker.latestVersion {
+                            Divider()
+                            HStack(spacing: 8) {
+                                Image(systemName: "sparkles")
+                                    .foregroundColor(.accentColor)
+                                Text(loc("App-Update verfügbar: v\(latest) (aktuell: v\(appUpdateChecker.currentVersion))",
+                                         "App update available: v\(latest) (current: v\(appUpdateChecker.currentVersion))"))
+                                    .font(.caption)
+                                Spacer()
+                                if let url = appUpdateChecker.releaseURL {
+                                    Button(loc("Öffnen", "Open")) {
+                                        NSWorkspace.shared.open(url)
+                                    }
+                                    .controlSize(.small)
                                 }
                             }
                         }
@@ -911,6 +929,13 @@ struct ContentView: View {
                 targetFolder = storedTargetFolder
             }
             checkDependencies()
+            Task {
+                await appUpdateChecker.checkForUpdates()
+                if appUpdateChecker.updateAvailable, let latest = appUpdateChecker.latestVersion {
+                    addLog(loc("Neues Update für WebMediaDownloader verfügbar: v\(latest) (aktuell: v\(appUpdateChecker.currentVersion)).",
+                               "New update available for WebMediaDownloader: v\(latest) (current: v\(appUpdateChecker.currentVersion))."), type: .info)
+                }
+            }
         }
         .onChange(of: targetFolder) { _, newValue in
             storedTargetFolder = newValue

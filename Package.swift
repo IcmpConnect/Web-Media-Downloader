@@ -19,6 +19,11 @@ let package = Package(
                 .process("app_icon.png"),
                 .process("Credits.rtf")
             ]
+        ),
+        .testTarget(
+            name: "WebMediaDownloaderTests",
+            dependencies: ["WebMediaDownloader"],
+            path: "Tests/WebMediaDownloaderTests"
         )
     ]
 )
